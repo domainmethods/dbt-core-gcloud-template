@@ -20,7 +20,11 @@ make_sandbox() {
 echo "dbt $*" >> "$DBT_CALL_LOG"
 case "$1" in
   ls) printf '%s\n' "${STUB_LS:-model_a,model_b}" | tr , '\n' ;;  # STUB_LS: comma-separated names
-  run-operation) echo "SUMMARY|table=model_a|dev=1|prod=1|dev_not_in_prod=0|prod_not_in_dev=0" ;;
+  run-operation)
+    if [[ -n "${STUB_OVER_CAP:-}" && "$*" == *"model_name: '$STUB_OVER_CAP'"* ]]; then
+      echo "  Query exceeded limit for bytes billed: 10485760. 20971520 or higher required."; exit 1
+    fi
+    echo "SUMMARY|table=model_a|dev=1|prod=1|dev_not_in_prod=0|prod_not_in_dev=0" ;;
   *) : ;;
 esac
 STUB
@@ -101,6 +105,12 @@ WITH_MANIFEST=1 MANIFEST_JSON="$VERSIONED_MANIFEST" run_case 'HAS_MODEL_CHANGES=
 assert_not_contains "$(diff_call dim_v.v2)" "new_model: true" "dim_v.v2 (in manifest) is compared as usual"
 assert_contains "$(diff_call dim_v.v3)" "new_model: true" "dim_v.v3 (not in manifest) is passed as new"
 assert_not_contains "$(diff_call model_a)" "new_model: true" "unversioned model_a (in manifest) is compared as usual"
+
+echo "scenario 10: a diff stopped by the byte cap still gets a summary row"
+run_case 'HAS_MODEL_CHANGES=true STUB_OVER_CAP=model_b'
+SUMMARY=$(cat "$SANDBOX/diff_reports/summary.md")
+assert_contains "$SUMMARY" "| model_b | N/A | N/A | N/A | N/A | ⚠️ Over byte cap |" "model_b is reported as over the cap"
+assert_contains "$SUMMARY" "| model_a | 1 | 1 | 0 | 0 | 📊 Updated |" "model_a is still diffed"
 
 echo "results: passed: $PASS_COUNT, failed: $FAIL_COUNT"
 [[ $FAIL_COUNT -eq 0 ]]
