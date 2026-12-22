@@ -133,7 +133,7 @@ jobs:
           echo "RUN_FRESHNESS=false" >> $GITHUB_ENV
           echo "FRESHNESS_SELECT=" >> $GITHUB_ENV
           echo "DBT_BQ_PRIORITY=interactive" >> $GITHUB_ENV
-          echo "DBT_MAX_BYTES_BILLED=${{ secrets.CI_MAX_BYTES_BILLED }}" >> $GITHUB_ENV
+          echo "DBT_MAX_BYTES_BILLED=${{ secrets.CI_MAX_BYTES_BILLED || '1000000000000' }}" >> $GITHUB_ENV
           echo "DBT_JOB_EXECUTION_TIMEOUT_SEC=" >> $GITHUB_ENV
           # Ensure dbt-bigquery (profiles.ci) finds the credentials file minted by auth step
           echo "GOOGLE_APPLICATION_CREDENTIALS=${{ steps.auth.outputs.credentials_file_path }}" >> $GITHUB_ENV
