@@ -520,7 +520,7 @@ dbt docs generate --static
 
 Option A — ad‑hoc SQL in BigQuery UI:
 
-* Use `scripts/compare_template.sql` (set `dev_project`, `dev_dataset`, `prod_project`, `prod_dataset`, and `table_name`).
+* Paste `scripts/compare_template.sql`, set `dev_project`, `dev_dataset`, `prod_project`, `prod_dataset`, and `table_name`, and run it as one script.
 
 Option B — parameterized macro or helper:
 
@@ -987,6 +987,7 @@ Usage
 Cost guardrails (recommended per project)
 
 * **Per-query cap**: set `DBT_MAX_BYTES_BILLED` (in `infra/.env` / Cloud Run Job env vars) to a ceiling appropriate for your warehouse size.
+* **Per-query cap in CI**: 1 TB by default. To change it, set `CI_MAX_BYTES_BILLED` in `infra/.env` and rerun `infra/25-set-github-secrets.sh`, or set the GitHub secret directly. It covers PR `dbt build` queries and data diffs, which read every column of the dev and prod tables. A build query over the cap fails the PR check; a diff over it shows as "Over byte cap" in the PR summary. The prod cap does not apply to CI, and an empty value means the 1 TB default.
 * **Daily circuit breaker**: set custom BigQuery daily query quotas (`QueryUsagePerDay` and `QueryUsagePerUserPerDay` under **IAM & Admin → Quotas**) so a runaway loop cannot consume the default 200 TiB/day limit.
 * **Project-wide budget**: configure a GCP **Billing Budget** in Cloud Console (**Billing → Budgets & alerts**) to cover non-BigQuery spend (Cloud Run, GCS, Artifact Registry) as well; billing accounts live outside project IAM and are not scripted by `infra/`.
 

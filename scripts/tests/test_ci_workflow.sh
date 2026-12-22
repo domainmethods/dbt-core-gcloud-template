@@ -79,5 +79,9 @@ install_idx=$(wf "next((i for i, s in enumerate(w['jobs']['bigquery-ci']['steps'
 assert_eq "$( (( setup_py_idx >= 0 && setup_py_idx < install_idx )) && echo True || echo False )" "True" \
   "bigquery-ci runs actions/setup-python@v6 (3.11) before Python & dbt install"
 
+echo "scenario 6: CI queries take their byte cap from CI_MAX_BYTES_BILLED"
+assert_contains "$(wf "next(s['run'] for s in w['jobs']['bigquery-ci']['steps'] if s.get('name') == 'Set CI env')")" \
+  "DBT_MAX_BYTES_BILLED=\${{ secrets.CI_MAX_BYTES_BILLED || '1000000000000' }}\"" "CI env takes the cap from its own secret, 1 TB by default"
+
 echo "results: passed: $PASS_COUNT, failed: $FAIL_COUNT"
 [[ $FAIL_COUNT -eq 0 ]]

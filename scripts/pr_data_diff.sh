@@ -109,6 +109,10 @@ for m in "${MODELS[@]}"; do
 
   # Write output to file
   echo "$output" >> "$out"
+  # Without this row, a diff stopped by CI_MAX_BYTES_BILLED would vanish from the summary.
+  if [[ "$output" != *"SUMMARY|"* && "$output" == *"exceeded limit for bytes billed"* ]]; then
+    echo "SUMMARY|table=${m}|dev=OVER_CAP|prod=OVER_CAP|dev_not_in_prod=OVER_CAP|prod_not_in_dev=OVER_CAP" >> "$out"
+  fi
   echo >> "$out"
 done
 
@@ -146,6 +150,12 @@ if ls ${ARTIFACT_DIR}/*.txt >/dev/null 2>&1; then
         prod_rows="Error"
         dnp_rows="Error"
         pnd_rows="Error"
+      elif [[ "${prod_rows}" == "OVER_CAP" ]]; then
+        status="⚠️ Over byte cap"
+        dev_rows="N/A"
+        prod_rows="N/A"
+        dnp_rows="N/A"
+        pnd_rows="N/A"
       else
         status="📊 Updated"
       fi
