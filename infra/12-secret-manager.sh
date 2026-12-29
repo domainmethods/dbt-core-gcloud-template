@@ -23,40 +23,42 @@ fi
 NAMES=$(prod_secret_names "$PROD_SECRETS") || exit 2
 
 PROJECT_ID=${PROJECT_ID:?}
+# The job runs in PROD_PROJECT_ID and looks its secrets up there; its SA lives in PROJECT_ID.
+PROD_PROJECT_ID=${PROD_PROJECT_ID:-$PROJECT_ID}
 PROD_SA_ID=${PROD_SA_ID:?}
 PROD_SA_MEMBER="serviceAccount:${PROD_SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
 
 info "Ensuring API enabled: secretmanager.googleapis.com"
-gcloud services enable secretmanager.googleapis.com --project "$PROJECT_ID" >/dev/null
+gcloud services enable secretmanager.googleapis.com --project "$PROD_PROJECT_ID" >/dev/null
 
 while IFS= read -r name; do
-  if gcloud secrets describe "$name" --project "$PROJECT_ID" >/dev/null 2>&1; then
+  if gcloud secrets describe "$name" --project "$PROD_PROJECT_ID" >/dev/null 2>&1; then
     info "Secret exists: $name"
   else
     info "Creating secret: $name"
-    gcloud secrets create "$name" --replication-policy=automatic --project "$PROJECT_ID" >/dev/null
+    gcloud secrets create "$name" --replication-policy=automatic --project "$PROD_PROJECT_ID" >/dev/null
   fi
 
   # Granted per secret, not project-wide, so the job reads only what it mounts.
-  if gcloud secrets get-iam-policy "$name" --format=json --project "$PROJECT_ID" \
+  if gcloud secrets get-iam-policy "$name" --format=json --project "$PROD_PROJECT_ID" \
       | jq -e --arg m "$PROD_SA_MEMBER" '.bindings[]? | select(.role=="roles/secretmanager.secretAccessor") | .members[]? | select(.==$m)' >/dev/null 2>&1; then
     info "Prod SA already reads: $name"
   else
     info "Granting roles/secretmanager.secretAccessor on $name to ${PROD_SA_MEMBER}"
     gcloud secrets add-iam-policy-binding "$name" --member="$PROD_SA_MEMBER" \
-      --role=roles/secretmanager.secretAccessor --project "$PROJECT_ID" >/dev/null
+      --role=roles/secretmanager.secretAccessor --project "$PROD_PROJECT_ID" >/dev/null
   fi
 
   # Assigned outside [[ ]] so a failed list (e.g. permission denied) stops the
   # script instead of reading as "no value yet".
-  if ! versions=$(gcloud secrets versions list "$name" --filter="state=ENABLED" --limit=1 --format="value(name)" --project "$PROJECT_ID"); then
+  if ! versions=$(gcloud secrets versions list "$name" --filter="state=ENABLED" --limit=1 --format="value(name)" --project "$PROD_PROJECT_ID"); then
     echo "[error] Could not list versions of secret $name (gcloud error above)." >&2
     exit 1
   fi
   if [[ -z "$versions" ]]; then
-    warn "Secret $name has no value yet. The job will fail to start until it has one:"
+    warn "Secret $name has no value yet. Add one before the next deploy: without it the deploy fails and the job can't run until it has one:"
     warn "  read -rs VALUE   # paste it; not echoed, not in shell history"
-    warn "  printf '%s' \"\$VALUE\" | gcloud secrets versions add $name --data-file=- --project $PROJECT_ID; unset VALUE"
+    warn "  printf '%s' \"\$VALUE\" | gcloud secrets versions add $name --data-file=- --project $PROD_PROJECT_ID; unset VALUE"
   fi
 done <<<"$NAMES"
 

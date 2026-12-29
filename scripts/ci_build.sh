@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# CI build strategy (git-diff-scoped):
+# CI build strategy (git-diff-scoped). The workflow has already run dbt deps.
 #   1. No model changes detected                     → dbt parse only (syntax check)
-#   2. No production manifest available               → full build (no --defer; cannot
-#                                                        safely scope without state)
+#   2. No production manifest available, or FULL_BUILD=true (requirements.txt,
+#      profiles/ or dbt_project.yml vars changed: changes state:modified can't see)
+#                                                     → full build (no --defer)
 #   3. Manifest available, git-diff scope only         → build "$BUILD_SELECT" --defer
 #                                                        (unchanged ancestors defer to prod)
-#   4. Manifest available, macro/config change alongside
+#   4. Manifest available, macro/config/YAML change alongside
 #      model changes                                   → union "$BUILD_SELECT state:modified+"
 #                                                        --defer
 #   5. Manifest available, macro/config/YAML-only change
@@ -73,8 +74,6 @@ else
   echo "DBT_ARTIFACTS_BUCKET not set, skipping production manifest download"
 fi
 
-dbt deps
-
 echo ""
 echo "=== dbt Build Strategy ==="
 
@@ -87,7 +86,14 @@ if [[ "${HAS_MODEL_CHANGES:-true}" == "false" ]]; then
   exit 0
 fi
 
-if [[ "${HAS_STATE}" != "true" ]]; then
+if [[ "${FULL_BUILD:-false}" == "true" ]]; then
+  # dbt-core/adapter, profile or project-vars change: state:modified+ can't see it (the
+  # manifest is unchanged, or nodes render with new vars but unchanged SQL), so it would
+  # defer stale models to prod. Build everything (no defer).
+  echo "Strategy: full build (requirements.txt, profiles/ or dbt_project.yml vars changed)"
+  dbt build --target ci --exclude-resource-type test
+  CI_SELECT=""; CI_DEFER=""
+elif [[ "${HAS_STATE}" != "true" ]]; then
   # No prod manifest → cannot defer safely → full build.
   echo "No production state available, running full build"
   dbt build --target ci --exclude-resource-type test
@@ -98,7 +104,7 @@ elif [[ "${NEEDS_FALLBACK:-false}" == "false" && -n "${BUILD_SELECT:-}" ]]; then
   dbt build --target ci --select "${BUILD_SELECT}" --defer --state prod_state --exclude-resource-type test
   CI_SELECT="${BUILD_SELECT}"; CI_DEFER="--defer --state prod_state"
 elif [[ "${NEEDS_FALLBACK:-false}" == "true" && -n "${BUILD_SELECT:-}" ]]; then
-  # Macro/config change alongside model changes → union git scope with state:modified+.
+  # Macro/config/YAML change alongside model changes → union git scope with state:modified+.
   SEL="${BUILD_SELECT} state:modified+"
   echo "Strategy: git-diff + state:modified+ combined — ${SEL}"
   dbt build --target ci --select "${SEL}" --defer --state prod_state --exclude-resource-type test

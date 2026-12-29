@@ -3,9 +3,15 @@ name: release
 on:
   push:
     branches: [main]
-    paths-ignore: ["README.md"]
+
+# Keep the lock through the immediate Cloud Run execution.
+concurrency:
+  group: production-release
+  queue: max
+  cancel-in-progress: false
 
 env:
+  PROD_PROJECT_ID: ${{ secrets.GCP_PROJECT_PROD }}
   REGION: ${{ secrets.GCP_REGION }}
   SCHED_REGION: ${{ secrets.GCP_SCHED_REGION }}
   REPO: ${{ secrets.AR_REPO }}
@@ -25,6 +31,7 @@ jobs:
       - id: auth
         uses: google-github-actions/auth@v3
         with:
+          project_id: ${{ secrets.GCP_PROJECT_PROD }}
           workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
           service_account: ${{ secrets.GCP_PROD_SA_EMAIL }}
           token_format: access_token
@@ -36,7 +43,7 @@ jobs:
 
       - name: Build container
         run: |
-          IMAGE_URI="${{ env.REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_PROD }}/${{ env.REPO }}/${{ env.IMAGE_NAME }}:${{ github.sha }}"
+          IMAGE_URI="${REGION}-docker.pkg.dev/${PROD_PROJECT_ID:?Set GCP_PROJECT_PROD}/${REPO}/${IMAGE_NAME}:${GITHUB_SHA}"
           echo "IMAGE_URI=$IMAGE_URI" >> $GITHUB_ENV
           docker build -t "$IMAGE_URI" .
 
@@ -60,57 +67,109 @@ jobs:
         run: docker push "$IMAGE_URI"
 
       - name: Create/Update Cloud Run Job
+        id: apply
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROD_SA_EMAIL: ${{ secrets.GCP_PROD_SA_EMAIL }}
+          PROD_DATASET: ${{ secrets.PROD_DATASET }}
+          BQ_LOCATION: ${{ secrets.BQ_LOCATION }}
+          DBT_ARTIFACTS_BUCKET: ${{ secrets.DBT_ARTIFACTS_BUCKET }}
+          DBT_DOCS_BUCKET: ${{ secrets.DBT_DOCS_BUCKET }}
+          GENERATE_DOCS: ${{ secrets.GENERATE_DOCS }}
+          RUN_FRESHNESS: ${{ secrets.RUN_FRESHNESS }}
+          FRESHNESS_SELECT: ${{ secrets.FRESHNESS_SELECT }}
+          DBT_MAX_BYTES_BILLED: ${{ secrets.DBT_MAX_BYTES_BILLED }}
+          DBT_BQ_PRIORITY: ${{ secrets.DBT_BQ_PRIORITY }}
+          DBT_JOB_EXECUTION_TIMEOUT_SEC: ${{ secrets.DBT_JOB_EXECUTION_TIMEOUT_SEC }}
+          PROD_SECRETS: ${{ secrets.PROD_SECRETS }}
         run: |
           JOB=dbt-prod-run
           set -e
-          COMMON_ARGS=(
-            --image "$IMAGE_URI"
-            --service-account "${{ secrets.GCP_PROD_SA_EMAIL }}"
-            --task-timeout=3600s
-            --set-env-vars "DBT_TARGET=prod,CI=true,DBT_GCP_PROJECT_PROD=${{ secrets.GCP_PROJECT_PROD }},DBT_BQ_DATASET_PROD=${{ secrets.PROD_DATASET }},DBT_BQ_LOCATION=${{ secrets.BQ_LOCATION }},DBT_ARTIFACTS_BUCKET=${{ secrets.DBT_ARTIFACTS_BUCKET }},DBT_DOCS_BUCKET=${{ secrets.DBT_DOCS_BUCKET }},GENERATE_DOCS=true,DBT_PROFILES_DIR=/app/profiles"
-            --region "${{ env.REGION }}"
+          job_location=(--project "$PROD_PROJECT_ID" --region "$REGION")
+          args=(--image "$IMAGE_URI" "${job_location[@]}")
+          job_env=(
+            DBT_TARGET=prod CI=true
+            "DBT_GCP_PROJECT_PROD=$PROD_PROJECT_ID"
+            "DBT_BQ_DATASET_PROD=$PROD_DATASET"
+            "DBT_BQ_LOCATION=$BQ_LOCATION"
+            "DBT_ARTIFACTS_BUCKET=$DBT_ARTIFACTS_BUCKET"
+            "DBT_DOCS_BUCKET=$DBT_DOCS_BUCKET"
+            "DBT_PROFILES_DIR=$DBT_PROFILES_DIR"
           )
-          # Secret Manager secrets as env vars (#32). PROD_SECRETS is ENV_VAR=secret-name
-          # pairs; infra/12-secret-manager.sh creates them and grants the prod SA access.
-          PROD_SECRETS="${{ secrets.PROD_SECRETS }}"
+          # Secret Manager secrets as env vars (#32): ENV_VAR=secret-name pairs, set up by
+          # infra/12-secret-manager.sh. An update adds or changes the listed ones and keeps
+          # any others on the job, like the other operator-owned settings (#160).
+          secret_map=""
           if [[ -n "$PROD_SECRETS" ]]; then
             source scripts/prod_secrets.sh
-            COMMON_ARGS+=(--set-secrets "$(prod_secrets_flag "$PROD_SECRETS")")
+            secret_map=$(prod_secrets_flag "$PROD_SECRETS")
           fi
-          if gcloud run jobs describe "$JOB" --region "${{ env.REGION }}" >/dev/null 2>&1; then
-            gcloud run jobs update "$JOB" "${COMMON_ARGS[@]}"
+          if gcloud run jobs describe "$JOB" "${job_location[@]}" >/dev/null 2>&1; then
+            action=update
+            [[ -z "$secret_map" ]] || args+=(--update-secrets "$secret_map")
+            args+=(--update-env-vars "$(IFS=,; printf '%s' "${job_env[*]}")")
           else
-            gcloud run jobs create "$JOB" "${COMMON_ARGS[@]}" \
-              --memory=2Gi --cpu=1 --max-retries=0
+            action=create
+            job_env+=(
+              "GENERATE_DOCS=${GENERATE_DOCS:-true}"
+              "RUN_FRESHNESS=${RUN_FRESHNESS:-true}"
+              "FRESHNESS_SELECT=${FRESHNESS_SELECT:-}"
+              "DBT_MAX_BYTES_BILLED=${DBT_MAX_BYTES_BILLED:-}"
+              "DBT_BQ_PRIORITY=${DBT_BQ_PRIORITY:-interactive}"
+              "DBT_JOB_EXECUTION_TIMEOUT_SEC=${DBT_JOB_EXECUTION_TIMEOUT_SEC:-}"
+            )
+            # A config file preserves commas and spaces in selectors.
+            env_file=$(mktemp --suffix=.yaml)
+            trap 'rm -f "$env_file"' EXIT
+            jq -n --args '
+              $ARGS.positional | map(index("=") as $i | {key: .[:$i], value: .[$i+1:]}) | from_entries
+            ' "${job_env[@]}" > "$env_file"
+            args+=(--env-vars-file "$env_file" --service-account "$PROD_SA_EMAIL"
+              --task-timeout=3600s --memory=2Gi --cpu=1 --max-retries=0)
+            [[ -z "$secret_map" ]] || args+=(--set-secrets "$secret_map")
           fi
 
+          # Read the live ref after selecting the action and before changing the job.
+          current_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')
+          if [[ ! "$current_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not verify the head of main."
+            exit 1
+          fi
+          if [[ "$GITHUB_SHA" != "$current_sha" ]]; then
+            echo "::notice::Skipping superseded release $GITHUB_SHA. Current main is $current_sha."
+            exit 0
+          fi
+          gcloud run jobs "$action" "$JOB" "${args[@]}"
+          echo "applied=true" >> "$GITHUB_OUTPUT"
+
       - name: Schedule the job (Cloud Scheduler)
+        if: steps.apply.outputs.applied == 'true'
         env:
           # Via env, not inlined into the script, so the value is never parsed as shell.
           SCHED_CRON: ${{ secrets.SCHED_CRON }}
+          SCHED_SA_EMAIL: ${{ secrets.GCP_SCHEDULER_INVOKER_SA }}
         run: |
+          JOB=dbt-prod-run
           SCHED=dbt-prod-nightly
           # Same cron as infra/40-schedule-prod-job.sh, so a release doesn't reset it (#64).
           SCHED_CRON="${SCHED_CRON:-0 6 * * *}"
-          EXEC_URI="https://run.googleapis.com/v2/projects/${{ secrets.GCP_PROJECT_PROD }}/locations/${{ env.REGION }}/jobs/dbt-prod-run:run"
-          if ! gcloud scheduler jobs describe "$SCHED" --location "${{ env.SCHED_REGION }}" >/dev/null 2>&1; then
-            gcloud scheduler jobs create http "$SCHED" \
-              --location "${{ env.SCHED_REGION }}" \
-              --schedule "$SCHED_CRON" \
-              --uri "$EXEC_URI" \
-              --http-method POST \
-              --oauth-service-account-email "${{ secrets.GCP_SCHEDULER_INVOKER_SA }}"
+          EXEC_URI="https://run.googleapis.com/v2/projects/${PROD_PROJECT_ID}/locations/${REGION}/jobs/${JOB}:run"
+          bash scripts/ensure_run_job_invoker.sh "$JOB" "$PROD_PROJECT_ID" "$REGION" "$SCHED_SA_EMAIL"
+          sched_location=(--project "$PROD_PROJECT_ID" --location "${SCHED_REGION:-$REGION}")
+          if gcloud scheduler jobs describe "$SCHED" "${sched_location[@]}" >/dev/null 2>&1; then
+            action=update
           else
-            gcloud scheduler jobs update http "$SCHED" \
-              --location "${{ env.SCHED_REGION }}" \
-              --schedule "$SCHED_CRON" \
-              --uri "$EXEC_URI" \
-              --http-method POST \
-              --oauth-service-account-email "${{ secrets.GCP_SCHEDULER_INVOKER_SA }}"
+            action=create
           fi
+          gcloud scheduler jobs "$action" http "$SCHED" "${sched_location[@]}" \
+            --schedule "$SCHED_CRON" \
+            --uri "$EXEC_URI" \
+            --http-method POST \
+            --oauth-service-account-email "$SCHED_SA_EMAIL"
 
       - name: Run prod job now and ensure artifacts pushed
+        if: steps.apply.outputs.applied == 'true'
         run: |
           echo "Executing dbt-prod-run and waiting for completion..."
-          gcloud run jobs execute dbt-prod-run --region "${{ env.REGION }}" --wait
+          gcloud run jobs execute dbt-prod-run --project "$PROD_PROJECT_ID" --region "$REGION" --wait
           echo "Job execution completed successfully."

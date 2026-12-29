@@ -77,6 +77,7 @@ assert_contains "$CALLS" "secrets create db-pass --replication-policy=automatic 
 assert_eq "$(grep -c "add-iam-policy-binding .* --member=$SA_MEMBER --role=roles/secretmanager.secretAccessor" <<<"$CALLS")" "2" "grants accessor on each secret"
 assert_not_contains "$CALLS" "projects add-iam-policy-binding" "no project-wide grant"
 assert_contains "$RUN_OUT" "gcloud secrets versions add api-key --data-file=-" "says how to add a value"
+assert_contains "$RUN_OUT" "the job can't run until it has one" "warns that deploying without a value stops the job"
 assert_contains "$RUN_OUT" "read -rs VALUE" "reads the value without echo or shell history"
 assert_not_contains "$CALLS" "versions add" "never adds a value itself"
 
@@ -102,6 +103,14 @@ make_sandbox; run_case 'API_KEY=api-key' 'STUB_VERSIONS_FAIL=1'
 assert_eq "$RUN_RC" "1" "exits 1"
 assert_not_contains "$RUN_OUT" "has no value yet" "doesn't claim the secret is empty"
 assert_contains "$RUN_OUT" "PERMISSION_DENIED" "shows gcloud's error"
+
+echo "scenario 5f: with a separate PROD_PROJECT_ID, secrets live there and the SA keeps its PROJECT_ID home"
+make_sandbox; printf 'PROD_PROJECT_ID=prod-proj\n' >> "$SANDBOX/infra/.env"
+run_case 'API_KEY=api-key'
+assert_eq "$RUN_RC" "0" "exits 0"
+assert_eq "$(grep -c -v -- '--project prod-proj' <<<"$CALLS")" "0" "every call targets prod-proj"
+assert_contains "$CALLS" "--member=$SA_MEMBER" "grants the prod SA from PROJECT_ID"
+assert_contains "$RUN_OUT" "--data-file=- --project prod-proj" "the add-a-value command names prod-proj"
 
 # 30-deploy sandbox: gcloud stub reports the image tag as present, so nothing is
 # built; PATH holds only the stub and linked tools, so no host docker or gcloud runs.
@@ -152,6 +161,11 @@ make_deploy_sandbox ''; run_deploy
 assert_eq "$RUN_RC" "0" "exits 0"
 assert_contains "$CALLS" "run jobs deploy" "deploys"
 assert_not_contains "$CALLS" "--set-secrets" "no --set-secrets"
+
+echo "scenario 5g: 30-deploy with a bad PROD_SECRETS entry never touches the job"
+make_deploy_sandbox 'API_KEY'; run_deploy
+assert_eq "$RUN_RC" "2" "exits 2"
+assert_not_contains "$CALLS" "run jobs deploy" "does not deploy"
 
 echo "scenario 5e: check-operator-iam.sh checks the role 12-secret-manager.sh needs"
 assert_contains "$(cat "$REPO_ROOT/infra/check-operator-iam.sh")" \
