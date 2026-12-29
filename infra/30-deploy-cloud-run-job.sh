@@ -19,6 +19,15 @@ info(){ echo "[info] $*"; }
 
 require_env PROJECT_ID REGION AR_REPO IMAGE_NAME IMAGE_TAG PROD_SA_ID PROD_DATASET BQ_LOCATION
 
+# Secret Manager secrets as env vars (#32); infra/12-secret-manager.sh sets them up.
+# Parsed first, so a bad entry stops the script before it creates or builds anything.
+SECRET_ARGS=()
+if [[ -n "${PROD_SECRETS:-}" ]]; then
+  source ../scripts/prod_secrets.sh
+  SECRET_MAP=$(prod_secrets_flag "$PROD_SECRETS")
+  [[ -z "$SECRET_MAP" ]] || SECRET_ARGS=(--set-secrets="$SECRET_MAP")
+fi
+
 PROD_PROJECT_ID="${PROD_PROJECT_ID:-$PROJECT_ID}"
 PROD_SA_EMAIL="${PROD_SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
 IMAGE_PATH="${REGION}-docker.pkg.dev/${PROD_PROJECT_ID}/${AR_REPO}/${IMAGE_NAME}"
@@ -130,13 +139,6 @@ if [[ -n "${DBT_JOB_EXECUTION_TIMEOUT_SEC:-}" ]]; then
   env_kvs+=("DBT_JOB_EXECUTION_TIMEOUT_SEC=${DBT_JOB_EXECUTION_TIMEOUT_SEC}")
 fi
 ENV_VARS="$(IFS=,; echo "${env_kvs[*]}")"
-
-# Secret Manager secrets as env vars (#32); infra/12-secret-manager.sh sets them up.
-SECRET_ARGS=()
-if [[ -n "${PROD_SECRETS:-}" ]]; then
-  source ../scripts/prod_secrets.sh
-  SECRET_ARGS=(--set-secrets="$(prod_secrets_flag "$PROD_SECRETS")")
-fi
 
 info "Deploying Cloud Run Job 'dbt-prod-run' with image: ${IMAGE_URI}"
 gcloud run jobs deploy dbt-prod-run \

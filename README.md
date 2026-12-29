@@ -620,12 +620,13 @@ identity's job IAM permission. Existing installs can rerun bootstrap to add it.
 Releases update the image, dbt target and profiles path, CI mode, BigQuery
 coordinates, and artifact/docs bucket names. Configure runtime settings such as
 query limits, freshness, docs, hooks and secret references on the Cloud Run job
-after creation. A release retains those settings.
+after creation. A release retains those settings, except that it reapplies the
+secrets listed in [`PROD_SECRETS`](#secrets), so change or pin those there.
 
 For the first release, run `infra/25-set-github-secrets.sh` after editing
 `infra/.env`, or set the corresponding GitHub Actions secrets manually
 (`GENERATE_DOCS`, `RUN_FRESHNESS`, `FRESHNESS_SELECT`, `DBT_MAX_BYTES_BILLED`,
-`DBT_BQ_PRIORITY`, and `DBT_JOB_EXECUTION_TIMEOUT_SEC`). Job creation reads these
+`DBT_BQ_PRIORITY`, `DBT_JOB_EXECUTION_TIMEOUT_SEC`, and `PROD_SECRETS`). Job creation reads these
 values. Empty settings use the documented defaults.
 
 Runtime defaults (Cloud Run Job):
@@ -793,10 +794,11 @@ source infra/85-ensure-notification-channels.sh
 API keys and passwords the models need at run time (for example in `hooks/pre_run.py`) come from Secret Manager, not env vars or the image.
 
 * List them in `infra/.env` as `PROD_SECRETS=API_KEY=api-key,DB_PASS=db-pass`: each entry is the env var the job sees, then the secret's name. Add `:<version>` to pin one; the default is `latest`.
-* `(cd infra && ./12-secret-manager.sh)` creates any missing secret and grants the prod service account `roles/secretmanager.secretAccessor` on each one, not project-wide. It never takes values. Add them yourself, reading the value with `read -rs` so it isn't echoed or saved in shell history: `read -rs VALUE`, then `printf '%s' "$VALUE" | gcloud secrets versions add api-key --data-file=-; unset VALUE`. **Give every secret a value before you deploy.** If one has none, the deploy fails, and a job that was already working can't run until you add the value and deploy again. The script warns about each secret that has no value yet.
+* `(cd infra && ./12-secret-manager.sh)` creates any missing secret and grants the prod service account `roles/secretmanager.secretAccessor` on each one, not project-wide. It never takes values. Add them yourself, reading the value with `read -rs` so it isn't echoed or saved in shell history: `read -rs VALUE`, then `printf '%s' "$VALUE" | gcloud secrets versions add api-key --data-file=-; unset VALUE`. **Give every secret a value before you deploy.** If one has none, the deploy fails, and a job that was already working can't run until you add the value and deploy again. The script warns about each secret that has no value yet, or whose version in `PROD_SECRETS` is missing or disabled.
 * The secrets are created in `PROD_PROJECT_ID` (default: `PROJECT_ID`), where the job runs. For the `gcloud secrets` and `gcloud run` commands here, pass `--project` if that isn't your default project.
 * `infra/25-set-github-secrets.sh` copies `PROD_SECRETS` to GitHub, and `release.yml` passes it to the job.
   * **A release only adds or changes** the listed secrets (`--update-secrets`). Any other secret on the job stays, including one you added by hand.
+  * **To move a plain env var to Secret Manager:** if the job already has the variable as a plain value, remove it just before you deploy: `gcloud run jobs update dbt-prod-run --region <REGION> --remove-env-vars <ENV_VAR>`. Otherwise the release fails with "already been set with a different type". The job runs without the variable until that deploy finishes.
   * **To remove one:** take it out of `PROD_SECRETS`, re-run `infra/25-set-github-secrets.sh`, then run `gcloud run jobs update dbt-prod-run --region <REGION> --remove-secrets <ENV_VAR>` (or `--clear-secrets` for all).
   * `infra/30-deploy-cloud-run-job.sh` resets the job from `infra/.env`, so there `PROD_SECRETS` replaces the whole list (`--set-secrets`). With `PROD_SECRETS` empty it leaves the job's secrets as they are.
 

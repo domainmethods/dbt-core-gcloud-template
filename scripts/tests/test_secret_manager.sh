@@ -19,7 +19,7 @@ echo "scenario 1: prod_secrets_flag adds :latest and keeps pinned versions"
 source "$REPO_ROOT/scripts/prod_secrets.sh"
 assert_eq "$(prod_secrets_flag 'API_KEY=api-key,DB_PASS=db-pass:3')" "API_KEY=api-key:latest,DB_PASS=db-pass:3" "flag value"
 assert_eq "$(prod_secrets_flag ' API_KEY = api-key , ')" "API_KEY=api-key:latest" "spaces and a trailing comma are tolerated"
-assert_eq "$(prod_secret_names 'API_KEY=api-key,DB_PASS=db-pass:3' | tr '\n' ' ')" "api-key db-pass " "secret names, versions stripped"
+assert_eq "$(prod_secrets_flag ' , ')" "" "a list with no entries gives an empty value"
 for bad in 'API_KEY' 'api_key=x' 'API_KEY=bad/name' 'API_KEY=x:v2' 'A=x,A=y'; do
   out=$(prod_secrets_flag "$bad" 2>&1); rc=$?
   assert_eq "$rc" "2" "rejects '$bad'"
@@ -29,7 +29,7 @@ assert_contains "$(prod_secrets_flag 'API_KEY' 2>&1)" "ENV_VAR=secret-name" "err
 # Sandbox: $SANDBOX/infra/{12-secret-manager.sh,.env}, $SANDBOX/scripts/prod_secrets.sh,
 # a gcloud stub on PATH. State the stub reads:
 #   secrets/<name>          exists → secret exists; holds its IAM policy JSON
-#   versions/<name>         exists → secret has an enabled version
+#   versions/<name>         "<version><TAB><state>" lines, newest first
 make_sandbox() {
   SANDBOX=$(mktemp -d)
   mkdir -p "$SANDBOX/bin" "$SANDBOX/infra" "$SANDBOX/scripts" "$SANDBOX/secrets" "$SANDBOX/versions"
@@ -47,7 +47,7 @@ case "$1 $2" in
   "secrets get-iam-policy") cat "$STUB_DIR/secrets/$3"; exit 0 ;;
   "secrets add-iam-policy-binding") exit 0 ;;
   "secrets versions") [[ "${STUB_VERSIONS_FAIL:-0}" == 1 ]] && { echo "PERMISSION_DENIED: secretmanager.versions.list" >&2; exit 1; }
-    [[ "$3" == list && -f "$STUB_DIR/versions/$4" ]] && echo "projects/test-proj/secrets/$4/versions/1"; exit 0 ;;
+    [[ "$3" == list && -f "$STUB_DIR/versions/$4" ]] && cat "$STUB_DIR/versions/$4"; exit 0 ;;
 esac
 echo "unexpected gcloud call: $*" >&2; exit 3
 STUB
@@ -85,13 +85,34 @@ echo "scenario 4: re-run with secrets, grants and values in place changes nothin
 make_sandbox
 for s in api-key db-pass; do
   printf '{"bindings":[{"role":"roles/secretmanager.secretAccessor","members":["%s"]}]}\n' "$SA_MEMBER" > "$SANDBOX/secrets/$s"
-  : > "$SANDBOX/versions/$s"
+  printf '3\tENABLED\n2\tDISABLED\n' > "$SANDBOX/versions/$s"
 done
 run_case 'API_KEY=api-key,DB_PASS=db-pass:3'
 assert_eq "$RUN_RC" "0" "exits 0"
 assert_not_contains "$CALLS" "secrets create" "creates none"
 assert_not_contains "$CALLS" "add-iam-policy-binding" "grants none"
-assert_not_contains "$RUN_OUT" "versions add" "no missing-value warning"
+assert_not_contains "$RUN_OUT" "[warn]" "no warning"
+assert_contains "$RUN_OUT" "Secrets ready" "says the secrets are ready"
+
+echo "scenario 4b: warns when the version the job would use can't be read"
+make_sandbox; printf '2\tENABLED\n1\tENABLED\n' > "$SANDBOX/versions/db-pass"
+run_case 'DB_PASS=db-pass:3'
+assert_eq "$RUN_RC" "0" "exits 0"
+assert_contains "$RUN_OUT" "version 3 of db-pass, which doesn't exist" "pinned version is missing"
+assert_not_contains "$RUN_OUT" "Secrets ready" "doesn't say ready"
+make_sandbox; printf '2\tDISABLED\n1\tENABLED\n' > "$SANDBOX/versions/db-pass"
+run_case 'DB_PASS=db-pass'
+assert_contains "$RUN_OUT" "version latest of db-pass, which is DISABLED" "latest is the newest version, even when disabled"
+assert_not_contains "$RUN_OUT" "Secrets ready" "doesn't say ready"
+run_case 'DB_PASS=db-pass:1'
+assert_not_contains "$RUN_OUT" "[warn]" "pinning the enabled version is fine"
+run_case 'A=db-pass:1,B=db-pass:2'
+assert_contains "$RUN_OUT" "B uses version 2 of db-pass, which is DISABLED" "checks each entry when two share a secret"
+
+echo "scenario 4c: a list with only commas does nothing"
+make_sandbox; run_case ' , '
+assert_eq "$RUN_RC" "0" "exits 0"
+assert_eq "$CALLS" "" "no gcloud calls"
 
 echo "scenario 5: a bad entry stops before any change"
 make_sandbox; run_case 'API_KEY=api-key,oops'
@@ -165,11 +186,60 @@ assert_not_contains "$CALLS" "--set-secrets" "no --set-secrets"
 echo "scenario 5g: 30-deploy with a bad PROD_SECRETS entry never touches the job"
 make_deploy_sandbox 'API_KEY'; run_deploy
 assert_eq "$RUN_RC" "2" "exits 2"
-assert_not_contains "$CALLS" "run jobs deploy" "does not deploy"
+assert_eq "$CALLS" "" "stops before creating or building anything"
 
-echo "scenario 5e: check-operator-iam.sh checks the role 12-secret-manager.sh needs"
-assert_contains "$(cat "$REPO_ROOT/infra/check-operator-iam.sh")" \
-  '"roles/secretmanager.admin|secretmanager.secrets.create|' "checks roles/secretmanager.admin"
+echo "scenario 5h: 30-deploy with only commas passes no --set-secrets"
+make_deploy_sandbox ','; run_deploy
+assert_eq "$RUN_RC" "0" "exits 0"
+assert_not_contains "$CALLS" "--set-secrets" "no --set-secrets"
+
+# check-operator-iam sandbox: the operator holds every role on test-proj except
+# secretmanager.admin; policy-troubleshoot denies everything it is asked about.
+run_iam_check() {  # $1 = extra .env lines, $2 = project where the operator has secretmanager.admin
+  SANDBOX=$(mktemp -d); mkdir -p "$SANDBOX/bin" "$SANDBOX/infra"
+  cp "$REPO_ROOT/infra/check-operator-iam.sh" "$SANDBOX/infra/"
+  printf 'PROJECT_ID=test-proj\nPROJECT_NUMBER=1\nREGION=us-central1\n%b' "$1" > "$SANDBOX/infra/.env"
+  : > "$SANDBOX/calls.log"
+  cat > "$SANDBOX/bin/gcloud" <<'STUB'
+#!/usr/bin/env bash
+echo "gcloud $*" >> "$STUB_DIR/calls.log"
+case "$*" in
+  "auth list"*) echo op@example.com ;;
+  "services list"*) echo policytroubleshooter.googleapis.com ;;
+  "projects get-iam-policy"*)
+    roles=""
+    [[ "$3" == test-proj ]] && roles="iam.serviceAccountIamAdmin iam.serviceAccountUser serviceusage.serviceUsageAdmin iam.serviceAccountAdmin iam.workloadIdentityPoolAdmin artifactregistry.admin storage.admin bigquery.admin run.admin cloudscheduler.admin"
+    [[ "$3" == "$SM_ADMIN_ON" ]] && roles="$roles secretmanager.admin"
+    [[ "$3" == "$OWNER_ON" ]] && roles="$roles owner"
+    jq -n --arg r "$roles" '{bindings: [$r | split(" ")[] | select(. != "") | {role: ("roles/" + .), members: ["user:op@example.com"]}]}' ;;
+  "policy-troubleshoot iam"*) echo '{"access":"NOT_GRANTED"}' ;;
+esac
+STUB
+  printf '#!/bin/sh\n' > "$SANDBOX/bin/sleep"
+  chmod +x "$SANDBOX/bin/gcloud" "$SANDBOX/bin/sleep"
+  RUN_OUT=$(env -i PATH="$SANDBOX/bin:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" STUB_DIR="$SANDBOX" \
+    SM_ADMIN_ON="${2:-}" OWNER_ON="${3:-}" bash "$SANDBOX/infra/check-operator-iam.sh" 2>&1)
+  RUN_RC=$?
+}
+
+echo "scenario 5e: check-operator-iam.sh asks for secretmanager.admin only with PROD_SECRETS, where the secrets live"
+run_iam_check ''
+assert_eq "$RUN_RC" "0" "passes without the role when PROD_SECRETS is empty"
+assert_not_contains "$RUN_OUT" "secretmanager" "doesn't mention Secret Manager"
+run_iam_check 'PROD_SECRETS=API_KEY=api-key\n'
+assert_eq "$RUN_RC" "1" "fails without the role when PROD_SECRETS is set"
+assert_contains "$RUN_OUT" "[MISSING] secretmanager.secrets.create" "names the missing permission"
+run_iam_check 'PROD_SECRETS=API_KEY=api-key\n' test-proj
+assert_eq "$RUN_RC" "0" "passes with the role"
+SPLIT='PROD_SECRETS=API_KEY=api-key\nPROD_PROJECT_ID=prod-proj\n'
+run_iam_check "$SPLIT" test-proj
+assert_eq "$RUN_RC" "1" "the role on PROJECT_ID isn't enough with a separate PROD_PROJECT_ID"
+run_iam_check "$SPLIT" prod-proj
+assert_eq "$RUN_RC" "0" "the role on PROD_PROJECT_ID is"
+run_iam_check "$SPLIT" '' test-proj
+assert_eq "$RUN_RC" "1" "neither is Owner on PROJECT_ID"
+run_iam_check "$SPLIT" '' prod-proj
+assert_eq "$RUN_RC" "0" "Owner on PROD_PROJECT_ID is"
 
 echo "scenario 6: the script parses under /bin/bash (3.2 on macOS)"
 /bin/bash -n "$REPO_ROOT/infra/12-secret-manager.sh" && /bin/bash -n "$REPO_ROOT/scripts/prod_secrets.sh" \

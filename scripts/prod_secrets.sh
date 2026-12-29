@@ -36,14 +36,3 @@ prod_secrets_flag() {
   done <<<"$entries"
   echo "$out"
 }
-
-# Secret names, one per line, versions stripped.
-prod_secret_names() {
-  local entries entry name
-  entries=$(_prod_secret_entries "$1") || return 2
-  while IFS= read -r entry; do
-    [[ -z "$entry" ]] && continue
-    name="${entry#*=}"
-    echo "${name%%:*}"
-  done <<<"$entries"
-}
