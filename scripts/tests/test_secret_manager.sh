@@ -29,7 +29,8 @@ assert_contains "$(prod_secrets_flag 'API_KEY' 2>&1)" "ENV_VAR=secret-name" "err
 # Sandbox: $SANDBOX/infra/{12-secret-manager.sh,.env}, $SANDBOX/scripts/prod_secrets.sh,
 # a gcloud stub on PATH. State the stub reads:
 #   secrets/<name>          exists → secret exists; holds its IAM policy JSON
-#   versions/<name>         "<version><TAB><state>" lines, newest first
+#   versions/<name>         "<version><TAB><state>" lines, newest first. States in lower case,
+#                           as gcloud prints them with --format=value()
 make_sandbox() {
   SANDBOX=$(mktemp -d)
   mkdir -p "$SANDBOX/bin" "$SANDBOX/infra" "$SANDBOX/scripts" "$SANDBOX/secrets" "$SANDBOX/versions"
@@ -85,7 +86,7 @@ echo "scenario 4: re-run with secrets, grants and values in place changes nothin
 make_sandbox
 for s in api-key db-pass; do
   printf '{"bindings":[{"role":"roles/secretmanager.secretAccessor","members":["%s"]}]}\n' "$SA_MEMBER" > "$SANDBOX/secrets/$s"
-  printf '3\tENABLED\n2\tDISABLED\n' > "$SANDBOX/versions/$s"
+  printf '3\tenabled\n2\tdisabled\n' > "$SANDBOX/versions/$s"
 done
 run_case 'API_KEY=api-key,DB_PASS=db-pass:3'
 assert_eq "$RUN_RC" "0" "exits 0"
@@ -95,19 +96,19 @@ assert_not_contains "$RUN_OUT" "[warn]" "no warning"
 assert_contains "$RUN_OUT" "Secrets ready" "says the secrets are ready"
 
 echo "scenario 4b: warns when the version the job would use can't be read"
-make_sandbox; printf '2\tENABLED\n1\tENABLED\n' > "$SANDBOX/versions/db-pass"
+make_sandbox; printf '2\tenabled\n1\tenabled\n' > "$SANDBOX/versions/db-pass"
 run_case 'DB_PASS=db-pass:3'
 assert_eq "$RUN_RC" "0" "exits 0"
 assert_contains "$RUN_OUT" "version 3 of db-pass, which doesn't exist" "pinned version is missing"
 assert_not_contains "$RUN_OUT" "Secrets ready" "doesn't say ready"
-make_sandbox; printf '2\tDISABLED\n1\tENABLED\n' > "$SANDBOX/versions/db-pass"
+make_sandbox; printf '2\tdisabled\n1\tenabled\n' > "$SANDBOX/versions/db-pass"
 run_case 'DB_PASS=db-pass'
-assert_contains "$RUN_OUT" "version latest of db-pass, which is DISABLED" "latest is the newest version, even when disabled"
+assert_contains "$RUN_OUT" "version latest of db-pass, which is disabled" "latest is the newest version, even when disabled"
 assert_not_contains "$RUN_OUT" "Secrets ready" "doesn't say ready"
 run_case 'DB_PASS=db-pass:1'
 assert_not_contains "$RUN_OUT" "[warn]" "pinning the enabled version is fine"
 run_case 'A=db-pass:1,B=db-pass:2'
-assert_contains "$RUN_OUT" "B uses version 2 of db-pass, which is DISABLED" "checks each entry when two share a secret"
+assert_contains "$RUN_OUT" "B uses version 2 of db-pass, which is disabled" "checks each entry when two share a secret"
 
 echo "scenario 4c: a list with only commas does nothing"
 make_sandbox; run_case ' , '

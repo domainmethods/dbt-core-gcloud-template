@@ -73,7 +73,7 @@ while IFS= read -r entry; do
     warn "Secret $name has no value yet. Add one before the next deploy: without it the deploy fails and the job can't run until it has one:"
     warn "  read -rs VALUE   # paste it; not echoed, not in shell history"
     warn "  printf '%s' \"\$VALUE\" | gcloud secrets versions add $name --data-file=- --project $PROD_PROJECT_ID; unset VALUE"
-  elif [[ "$state" != ENABLED ]]; then
+  elif [[ "$state" != [Ee][Nn][Aa][Bb][Ll][Ee][Dd] ]]; then  # gcloud prints it in lower case here
     warned=1
     if [[ -z "$state" ]]; then problem="doesn't exist"; else problem="is $state"; fi
     warn "$var uses version $version of $name, which $problem. Fix it before the next deploy: until then the deploy fails and the job can't run."
