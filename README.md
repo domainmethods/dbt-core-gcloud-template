@@ -85,6 +85,8 @@ $EDITOR infra/.env   # Set PROJECT_ID, REGION, GITHUB_REPO, etc.
 
 #### Step 3: Configure GitHub Integration
 
+Configure the GitHub `production` environment and its deployment branch policy before running the WIF setup.
+
 ```bash
 (cd infra && ./20-wif-github.sh)      # Set up OIDC
 (cd infra && ./25-set-github-secrets.sh)  # Auto-configure repo secrets
@@ -349,7 +351,7 @@ dbt test
 
 # Generate docs locally
 dbt docs generate --static
-# Open target/index.html in browser
+# Open target/static_index.html in browser
 
 # Check data freshness
 dbt source freshness
@@ -451,12 +453,12 @@ Core flow (typical first run):
 Optional helpers (as needed):
 
 * [infra/50-ensure-dev-datasets.sh](#developer-onboarding) — Ensure per‑developer datasets + IAM (reads infra/devs.txt; supports --grant-job-user).
-* [infra/70-configure-docs-website.sh](#serve-dbt-docs-http) — Configure docs bucket website index; set PUBLIC=true for public read.
+* [infra/70-configure-docs-website.sh](#serve-dbt-docs-http) — Configure the docs website index and optionally grant public access to a dedicated docs bucket.
 * [infra/80-deploy-docs-viewer.sh](#docs-viewer-cloud-run-iam-only) — Deploy private Cloud Run docs viewer service (reads index.html from GCS).
 * [infra/81-grant-docs-viewer-access.sh](#docs-viewer-cloud-run-iam-only) — Grant run.invoker to users/groups for the docs viewer.
 * [infra/85-ensure-notification-channels.sh](#monitoring) — Create/reuse Monitoring email channels; writes NOTIFICATION_CHANNELS.
-* [infra/90-monitoring.sh](#monitoring) — Ensure alerting policies for Run Job, Scheduler, and BigQuery errors, and for a nightly run that never happens.
-* [infra/15-artifacts-lifecycle.sh](#docs--artifacts) — Set GCS lifecycle on artifacts/docs bucket (e.g., delete objects >30 days).
+* [infra/90-monitoring.sh](#monitoring) — Ensure alerting policies for Run Job, Scheduler, and BigQuery errors, for a nightly run that never happens, and for optional hourly BigQuery bytes-billed spikes.
+* [infra/15-artifacts-lifecycle.sh](#docs--artifacts) — Expire CI artifacts under `ci/` and per-execution diagnostics under `prod/runs/` after 30 days.
 * [infra/check-operator-iam.sh](#operator-iam-to-run-infra-scripts) — Check current operator’s project roles; helpful before running bootstrap.
 
 Tip: 25/50/70/80/81/85/90/15 are optional and can be run any time after 10 (and when their prerequisites exist).
@@ -507,7 +509,7 @@ DBT_BQ_LOCATION=US
 
 ```bash
 dbt docs generate --static
-# then open target/index.html
+# then open target/static_index.html
 ```
 
 > The `--static` flag produces a single HTML doc you can host or share easily (no extra assets). See community write‑ups on hosting dbt docs as a static site. ([Hiflylabs][4], [Metaplane][5])
@@ -518,7 +520,7 @@ dbt docs generate --static
 
 Option A — ad‑hoc SQL in BigQuery UI:
 
-* Use `scripts/compare_template.sql` (set `dev_project`, `dev_dataset`, `prod_project`, `prod_dataset`, and `table_name`).
+* Paste `scripts/compare_template.sql`, set `dev_project`, `dev_dataset`, `prod_project`, `prod_dataset`, and `table_name`, and run it as one script.
 
 Option B — parameterized macro or helper:
 
@@ -569,10 +571,10 @@ In addition to row/data diffs, the CI pipeline can generate a schema comparison 
 **Flow**
 
 1. OIDC auth in GitHub Actions (no JSON keys). Ensure `permissions: id-token: write`.
-2. Create ephemeral BigQuery dataset `ci_pr_<PR>_<runid>` (cleaned up at end). The bootstrap grants the CI service account `roles/bigquery.user` so it can create datasets. The workflow then hardens ACLs so only the CI service account is `WRITER` on the dataset (removes `projectWriters`); everyone else is read‑only.
+2. Create `ci_pr_<PR>_<runid>_<attempt>` and the custom-schema datasets listed in the CI manifest. The bootstrap grants the CI service account `roles/bigquery.user` so it can create datasets. The workflow labels each dataset with its repository and run attempt and removes the `projectWriters` ACL.
 3. **Slim CI**: `dbt build --select state:modified+ --defer --state <prod_artifacts>` so only changed nodes + dependents run, resolving upstream refs to prod objects. ([Medium][2], [Klaviyo Engineering][3])
 4. Generate docs and upload to `gs://$DBT_ARTIFACTS_BUCKET/ci/...`.
-5. Always drop the ephemeral dataset.
+5. Drop the datasets with matching ownership labels at the end of the attempt. The scheduled sweep removes older owned datasets left by interrupted runs. Unlabeled datasets created before this change are excluded from the sweep.
 
 > These Slim CI patterns (state selector + deferral) are documented in community engineering posts and case studies. ([Klaviyo Engineering][3], [Medium][2])
 
@@ -593,25 +595,50 @@ Note on INT_DATASET:
 
 ## Release (main → prod container)
 
+The workflow queues production releases through execution. It applies a candidate
+only if its SHA still matches `main` immediately before the job update. Every push
+to `main` triggers a release so the current head can deploy.
+
 **Secrets required**
 
 * `GCP_WIF_PROVIDER`
-* `GCP_PROD_SA_EMAIL` — prod runner SA
-* `GCP_PROJECT_PROD` — prod project id
-* `GCP_SCHEDULER_INVOKER_SA` — Scheduler invoker SA email
+* `GCP_PROD_SA_EMAIL` — release and runtime service account in `PROJECT_ID`
+* `GCP_PROJECT_PROD` — project for the runner image, Cloud Run job, Scheduler and production BigQuery dataset
+* `GCP_SCHEDULER_INVOKER_SA` — Scheduler OAuth service account in `GCP_PROJECT_PROD`
 
 **Flow**
 
 1. Build Docker image and push to **Artifact Registry** (requires `roles/artifactregistry.writer` on the repo).
 2. Create/update **Cloud Run Job** (e.g., `dbt-prod`) with that image.
-3. Create/update **Cloud Scheduler** trigger on the job (“Triggers” tab in the Job UI), or via CLI, to run on a cron schedule.
-4. (Optional) Execute once after deploy to refresh prod artifacts.
+3. Grant and verify the Scheduler OAuth account's `roles/run.invoker` binding on the job, then create or update the schedule.
+4. Execute once after deploy to refresh prod artifacts.
+
+Run `infra/10-bootstrap.sh` before the first release to provision the release
+identity's job IAM permission. Existing installs can rerun bootstrap to add it.
+
+Releases update the image, dbt target and profiles path, CI mode, BigQuery
+coordinates, and artifact/docs bucket names. Configure runtime settings such as
+query limits, freshness, docs, hooks and secret references on the Cloud Run job
+after creation. A release retains those settings.
+
+For the first release, run `infra/25-set-github-secrets.sh` after editing
+`infra/.env`, or set the corresponding GitHub Actions secrets manually
+(`GENERATE_DOCS`, `RUN_FRESHNESS`, `FRESHNESS_SELECT`, `DBT_MAX_BYTES_BILLED`,
+`DBT_BQ_PRIORITY`, and `DBT_JOB_EXECUTION_TIMEOUT_SEC`). Job creation reads these
+values. Empty settings use the documented defaults.
 
 Runtime defaults (Cloud Run Job):
 
 * Runs `dbt build` then `dbt source freshness` by default in prod (set `RUN_FRESHNESS=false` to disable, or scope with `FRESHNESS_SELECT`).
-* Uploads `manifest.json`, `run_results.json`, and `sources.json` to `gs://$DBT_ARTIFACTS_BUCKET/prod/`. A failed build, freshness check or docs step still uploads `run_results.json` and `sources.json` and then exits non-zero. `manifest.json` is replaced whenever every model, seed and snapshot built, even if data tests failed. The last uploaded one is kept (CI defers against it) when a model, seed or snapshot errored or was skipped, when the build's `run_results.json` is missing, or when `dbt build` exits 2 or higher. The job log says which case applied.
-* Optionally generates docs (`GENERATE_DOCS=true`) and uploads `target/index.html` to `gs://$DBT_DOCS_BUCKET/index.html` (falls back to `DBT_ARTIFACTS_BUCKET` if `DBT_DOCS_BUCKET` is unset).
+* Uploads `manifest.json`, `run_results.json`, and `sources.json` to `gs://$DBT_ARTIFACTS_BUCKET/prod/`. A failed build, freshness check or docs step still uploads `run_results.json` and `sources.json` and then exits non-zero. `manifest.json` is replaced whenever every model, seed and snapshot built, even if data tests failed. The last uploaded one is kept (CI defers against it) when a model, seed or snapshot errored, was skipped or has no result (for example because `DBT_BUILD_ARGS` selected or excluded it), when the build's `run_results.json` or manifest is missing or unreadable, or when `dbt build` exits 2 or higher. The job log says which case applied.
+* Optionally generates docs (`GENERATE_DOCS=true`) and uploads `target/static_index.html` to `gs://$DBT_DOCS_BUCKET/index.html` (falls back to `DBT_ARTIFACTS_BUCKET` if `DBT_DOCS_BUCKET` is unset).
+* Each shared object keeps the newest eligible publication by Cloud Run's reported execution `createTime`, using a SHA-256 digest of the execution name to break ties (the order is stored in `x-goog-meta-dbt-cloud-run-execution-order`, so a public docs bucket exposes only the timestamp and digest). Execution lookups retry briefly on connection errors, 429 and 5xx. GCS generation preconditions enforce the comparison at write time. Task retries retain the execution's order. Available `run_results.json` and `sources.json` are also saved under `prod/runs/<execution>/`, including for superseded executions. `infra/15-artifacts-lifecycle.sh` expires those copies after 30 days. [Cloud Run execution fields](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.jobs.executions)
+
+The fence covers uploads from scheduled and release-triggered executions. Each object advances independently. BigQuery builds can still overlap and modify the same production relations, so CI's manifest can differ from the warehouse after an overlapping write. GitHub release ordering is tracked separately in [#94](https://github.com/domainmethods/dbt-core-gcloud-template/issues/94).
+
+Before the first fenced release, pause the scheduler, stop other invocations and let every execution using the old image finish. Old images can still overwrite the shared objects directly. Resume the scheduler once the job uses the new image. When deploying with `infra/30-deploy-cloud-run-job.sh`, use a fresh `IMAGE_TAG` so it builds the new image.
+
+The default bootstrap's runtime service account already has `run.executions.get` and GCS object access. Custom runtime roles need `run.executions.get` and permission to read and replace the shared GCS objects. Direct uploads outside Cloud Run can write to unmarked objects. Replacing a fenced object requires a Cloud Run execution identity.
 
 > Cloud Run **Jobs** are built for batch/ETL: they run to completion and can be executed on a schedule by Cloud Scheduler without standing up servers.
 
@@ -628,6 +655,26 @@ cp infra/.env.example infra/.env
 $EDITOR infra/.env
 ```
 
+`PROJECT_ID` and `PROJECT_NUMBER` identify the project that owns WIF, the CI and
+prod runner service accounts, and the template's shared buckets. Set
+`PROD_PROJECT_ID` to put the prod image repository, Cloud Run job, Scheduler job
+and OAuth service account, and BigQuery prod dataset in a separate project. When
+it is blank, they use `PROJECT_ID`.
+
+For split projects, enable billing in both and run bootstrap with access to both.
+Cloud Scheduler requires its OAuth account in the Scheduler job's project.
+The Cloud Run job attaches the runner SA from `PROJECT_ID`, so the effective
+`iam.disableCrossProjectServiceAccountUsage` policy in `PROJECT_ID` must be
+unenforced. Bootstrap checks the policy, then grants the production Cloud Run
+service agent Token Creator on the runner SA. An organization administrator
+controls the policy. [Cloud Run service identity][run-cross-project]
+[Cloud Scheduler HTTP authentication][scheduler-http-auth]
+
+Run `25-set-github-secrets.sh` again after changing project ownership. If there
+is a schedule in the former production project, pause it before enabling the
+new schedule. Grant the runner SA read access to any source datasets outside the
+production project.
+
 2. Enable APIs, create SAs, **Artifact Registry** repo, datasets, docs bucket, and IAM:
 
 ```bash
@@ -635,6 +682,7 @@ $EDITOR infra/.env
 ```
 
 * Artifact Registry repo creation uses `gcloud artifacts repositories create ...`.
+* If local deployment falls back to Cloud Build, the build runs in the production project and its build service account needs writer access to the image repository.
 
 Key env toggles (`infra/.env`):
 
@@ -645,10 +693,14 @@ Key env toggles (`infra/.env`):
 
 3. Configure GitHub **OIDC / Workload Identity Federation** (no keys):
 
+Install and sign in to `gh`. In GitHub, create the `production` environment and select only the `main` branch for deployments. The protected-branches policy also works when `main` is protected.
+
 ```bash
 (cd infra && ./20-wif-github.sh)
 ```
 
+* Use a dedicated `github-pool` with only the template's GitHub provider. CI retains repository scope. The production binding requires a push to `main` in this repository's `.github/workflows/release.yml` with the `production` environment.
+* For existing installs, rerun this script to replace the old repository-wide grant on the production service account. The GitHub provider secret stays the same.
 * Put the printed `workload_identity_provider` and `service_account` into GitHub Secrets (`GCP_WIF_PROVIDER`, `GCP_CI_SA_EMAIL`).
 * We rely on the official `google-github-actions/auth` Action; OIDC requires `permissions: id-token: write` in the workflow.
 
@@ -730,7 +782,8 @@ source infra/85-ensure-notification-channels.sh
   * GitHub build/publish needs `roles/artifactregistry.writer` on the target repo; runners log in via OIDC.
 * **Scheduler → Cloud Run Job**:
 
-  * Give the Scheduler’s SA permission to invoke the job trigger (use the UI “Add Scheduler Trigger” flow to wire this securely).
+  * The release workflow and `infra/40-schedule-prod-job.sh` grant the Scheduler SA `roles/run.invoker` on `dbt-prod-run` and read back the job's IAM policy before configuring the schedule.
+  * Bootstrap gives the release identity the custom `dbtReleaseJobIam` role in the production project. It contains only `run.jobs.setIamPolicy` and its IAM condition permits changes only to `roles/run.invoker` grants on Cloud Run jobs. [Cloud Run permissions][run-iam-permissions] [IAM conditions for role grants][iam-role-grants]
 
 ---
 
@@ -788,6 +841,8 @@ The person/service running scripts in `infra/` needs elevated, temporary permiss
   * `roles/serviceusage.serviceUsageAdmin` (enable required APIs)
   * `roles/iam.serviceAccountAdmin` (create service accounts)
   * `roles/iam.serviceAccountIamAdmin` (set IAM policy on service accounts)
+  * `roles/iam.roleAdmin` (create the custom release job IAM role)
+  * `roles/resourcemanager.projectIamAdmin` (set project IAM bindings)
   * `roles/iam.workloadIdentityPoolAdmin` (create/update WIF pool/provider)
   * `roles/artifactregistry.admin` (create Artifact Registry repo)
   * `roles/storage.admin` (create bucket + set IAM)
@@ -802,7 +857,7 @@ Notes:
 
 * These are for the operator only. Runtime SAs (CI and Prod) use the minimal roles listed above in “IAM & Security”.
 * Many orgs grant Project Owner to the bootstrapper, run `infra/10-bootstrap.sh` and `infra/20-wif-github.sh`, then revoke and keep least‑privilege going forward.
-* Important: Project Owner does not implicitly include BigQuery dataset admin. To change dataset IAM (e.g., grant the CI/Prod SAs reader/editor on `analytics`), the operator needs `roles/bigquery.admin` (or dataset‑level ownership). If missing, `infra/10-bootstrap.sh` will warn with `bigquery.datasets.setIamPolicy` and continue.
+* Changing dataset access requires the operator to be able to read and update its ACL. Use a current BigQuery CLI and grant `roles/bigquery.admin` or dataset-level ownership as needed.
 * You can disable dataset IAM management entirely by setting `MANAGE_DATASET_IAM=false` in `infra/.env`. The bootstrap will then skip those bindings and avoid warnings in locked‑down environments.
 
 Check your current permissions:
@@ -813,42 +868,44 @@ Check your current permissions:
 
 The script compares your active gcloud principal against the required project roles and flags any missing ones. It also suggests `serviceAccountUser` bindings on specific SAs if needed. It checks direct bindings; if you receive roles via a group, it may not detect that.
 
-### Troubleshooting: dataset IAM warnings in bootstrap
+### Troubleshooting: dataset ACL errors in bootstrap
 
-If you see lines like:
-
-```
-[warn] Failed to set IAM on dataset dm-website-426721:analytics. Check your permissions (need bigquery.datasets.setIamPolicy). Continuing.
-```
-
-This means the operator does not have permission to modify dataset IAM. Options:
+Bootstrap stops if it cannot read a versioned ACL or update it with the etag it read. If the dataset changed concurrently, rerun bootstrap to read the latest ACL. If the operator lacks permissions:
 
 * Grant the operator `roles/bigquery.admin` temporarily and re‑run `infra/10-bootstrap.sh`.
 * Have a privileged admin grant the CI SA `roles/bigquery.dataViewer` on prod datasets and the Prod SA `roles/bigquery.dataEditor`.
-* Ignore the warnings if dataset IAM is managed centrally; the rest of bootstrap (APIs, SAs, bucket IAM, etc.) proceeds.
+* Set `MANAGE_DATASET_IAM=false` if dataset IAM is managed centrally.
 
 ---
 
 ## Docs & Artifacts
 
-* CI publishes `manifest.json` and optional static docs to your `DBT_ARTIFACTS_BUCKET`.
+* CI lists objects and reads `prod/manifest.json` using Storage Object Viewer on the effective artifacts bucket. It uploads and replaces PR artifacts under `ci/` using a conditional Storage Object User grant. The effective bucket is `DBT_ARTIFACTS_BUCKET`, or `DBT_DOCS_BUCKET` when the two are shared.
+* Optionally run `infra/15-artifacts-lifecycle.sh` with `jq` and `curl` to expire only `ci/` and `prod/runs/` objects after 30 days. It replaces the exact legacy 30-day bucket-wide Delete rule and keeps other rules.
+* Bootstrap creates new buckets with uniform bucket-level access. For an existing artifacts bucket, migrate access that depends on object ACLs before enabling uniform bucket-level access. [Google Cloud migration guidance](https://docs.cloud.google.com/storage/docs/uniform-bucket-level-access#assign-iam-equivalents-to-object-acls)
+* Rollback is limited. While the conditional CI grant exists, uniform bucket-level access can't be disabled; remove the grant's condition (or the grant) first. After 90 days enabled, uniform bucket-level access locks permanently. Enabling it hides existing object ACLs, which come back only if it is disabled again, so move ACL-based access to IAM before you enable it.
+* On rerun, bootstrap verifies the CI grants before removing CI's previous unconditional Storage Object Admin grants on the artifacts and docs buckets. Check any separately managed or inherited grants when auditing effective access.
 * For static docs, we use `dbt docs generate --static` and host a single HTML file if needed (see community examples of static hosting). ([Hiflylabs][4], [Metaplane][5])
 
 ---
 
 ## Serve dbt Docs (HTTP)
 
-The job can generate a single-file site (`target/index.html`) via `dbt docs generate --static` and upload it to the docs bucket. You have a few options to view it over HTTP:
+The job can generate a single-file site (`target/static_index.html`) via `dbt docs generate --static` and upload it to the docs bucket as `index.html`. You have a few options to view it over HTTP:
 
 * Option A — Simple public website (fastest)
-  * Make the docs bucket a static website and grant public read.
+  * Set `DBT_DOCS_BUCKET` to a dedicated bucket containing only docs intended for public access.
+  * Set `DBT_ARTIFACTS_BUCKET` to a different bucket. An empty value defaults to the docs bucket.
+  * Update the bootstrap and deployment configuration to use those buckets before enabling public access.
   * Configure and print URL:
-    * `(cd infra && PUBLIC=true ./70-configure-docs-website.sh)`
+    * `(cd infra && DOCS_PUBLIC=true ./70-configure-docs-website.sh)`
     * Then open: `https://storage.googleapis.com/${DBT_DOCS_BUCKET}/index.html`
+  * `DOCS_PUBLIC=true` or `DOCS_PUBLIC=false` in the shell takes precedence over `PUBLIC` in `infra/.env`. A `PUBLIC` already in the shell (for example, exported by `setup-env.sh`) is ignored; the script re-reads it from `infra/.env`.
   * Caution: Public means world-readable. Use only if acceptable.
 
 * Option B — Private access (no public read)
-  * Keep the bucket private (default). View via Cloud Console (Storage > Buckets > your bucket > `index.html` > Open in browser) when authenticated.
+  * Run `(cd infra && DOCS_PUBLIC=false ./70-configure-docs-website.sh)` to revoke the website helper's public reader grant. It checks bucket IAM for remaining public grants. Inherited IAM and object ACLs are separate access controls.
+  * View via Cloud Console (Storage > Buckets > your bucket > `index.html` > Open in browser) when authenticated.
   * For a private HTTP endpoint, consider a Cloud Run proxy or Load Balancer + CDN with IAM integration. Ask if you want me to add a tiny Cloud Run service that serves the file from GCS using the service account.
 
 * Option C — Load Balancer + CDN (prod-grade)
@@ -884,18 +941,39 @@ Runtime envs:
 
 Automatic upload on prod runs:
 
-* If the prod job sets `GENERATE_DOCS=true` and `DBT_DOCS_BUCKET=<bucket>`, the dbt container uploads `target/index.html` to `gs://<bucket>/index.html` automatically after generation.
+* If the prod job sets `GENERATE_DOCS=true` and `DBT_DOCS_BUCKET=<bucket>`, the dbt container uploads `target/static_index.html` to `gs://<bucket>/index.html` automatically after generation.
 
 ---
+
+## Packages
+
+Packages are the easiest way to pay for work nobody uses. The template ships only `dbt_utils`, but most projects add connector or analytics packages. `dbt_project.yml` has commented examples for both points below.
+
+**Commit `package-lock.yml`.** `dbt deps` writes it with the exact version (and hash) it installed. Committed, it keeps your laptop, CI and the nightly job on the same package versions even when `packages.yml` uses a range. After changing `packages.yml`, run `dbt deps` and commit both files. CI treats a `package-lock.yml` change like a macro change and rebuilds the models that use the changed package macros (`state:modified+`).
+
+**Disable package models nothing reads (#67).** A package builds every model it ships, nightly and in every CI run. Downstream, turning off unread models removed about 48 models from the build, and six of them alone billed hundreds of GiB a week across prod and CI. To find safe candidates:
+
+1. In `target/manifest.json`, use `child_map` to keep only package models with no descendant in your own project.
+2. Check `INFORMATION_SCHEMA.JOBS_BY_PROJECT` for non-dbt queries (BI tools, notebooks) that read them.
+3. Set `+enabled: false` on whole subtrees. Disabling a model that an enabled package model still refs breaks the parse.
+
+**Bound package tests on incremental models (#69).** Only an incremental model's window can change between runs, but its package tests scan the full history every night. Downstream, two such tests went from about 42 GiB a night to about 1.2 GiB once bounded.
+
+* For generic tests, add `+where` under `data_tests:` in `dbt_project.yml`. It pushes through views, so partition pruning still works.
+* A generic test's config path includes the folders of the package YAML file that defines it: `data_tests: <package>: <folder>: <test_name>:`. Copy the path from the test's `fqn` in `target/manifest.json`. A path without the folder matches nothing, and dbt only warns about an unused configuration path, so check that warning after adding one.
+* Singular tests ignore `where:`. Disable the package copy and add a local copy in `tests/`, with the same SQL bounded to the window and the same severity.
+* `dbt_project.yml` renders before `vars` exist, so the lookback can't come from `var()` there. Hard-code it, with a comment naming the var it mirrors so a grep finds both.
+
+Rule of thumb: write a test at the grain it checks. A test that scans more than about 1 GiB should be bounded, or say in a comment why it can't be.
 
 ## Monitoring
 
 Set up basic monitoring for failures across the stack using log‑based metrics and alerting policies.
 
-* Metrics: `cloud_run_job_errors` (execution logs; audit logs excluded), `cloud_run_job_failures` (task-level text match, for dashboards), `cloud_scheduler_job_errors`, `bigquery_job_errors` (skips transients dbt retries past), `cloud_run_job_dbt_summary_heartbeat` (one per run that logged a dbt summary with results).
-* Policies: alert when count > 0 over 5 minutes; uses `gcloud beta/alpha monitoring policies`. The job failure policy uses the built-in `run.googleapis.com/job/completed_execution_count` (`result="failed"`), so it fires only when a whole execution fails after task retries. The missing-run policy fires when no heartbeat arrives for `MISSING_RUN_DURATION` (`3600s` to `88200s`, a multiple of 60; default and maximum `88200s`, 24h30m), so a paused scheduler or a job that never starts still pages. Lower it for jobs that run more than once a day.
+* Metrics: `cloud_run_job_errors` (execution logs; audit logs excluded), `cloud_run_job_failures` (task-level text match, for dashboards), `cloud_scheduler_job_errors`, `bigquery_job_errors` (skips transients dbt retries past), `cloud_run_job_dbt_summary_heartbeat` (one per run that logged a dbt summary with results), plus built-in `bigquery.googleapis.com/query/scanned_bytes_billed` when `BQ_BYTES_SCANNED_ALERT_GB` is set.
+* Policies: alert when count > 0 over 5 minutes; uses `gcloud beta/alpha monitoring policies`. The job failure policy uses the built-in `run.googleapis.com/job/completed_execution_count` (`result="failed"`), so it fires only when a whole execution fails after task retries. The missing-run policy fires when no heartbeat arrives for `MISSING_RUN_DURATION` (`3600s` to `88200s`, a multiple of 60; default and maximum `88200s`, 24h30m), so a paused scheduler or a job that never starts still pages. Lower it for jobs that run more than once a day. When `BQ_BYTES_SCANNED_ALERT_GB` > 0, one more policy fires when project BigQuery bytes billed exceed that many GB in an hour.
 * **The missing-run alert assumes the job runs at least once a day.** The API caps the wait at 24h30m, so a schedule with longer gaps (e.g. a weekday-only `SCHED_CRON`) pages on every gap. For such schedules set `MISSING_RUN_ALERT=false` in `infra/.env`. Turning it off does not delete a policy created earlier; the script warns and prints the delete command.
-* The heartbeat is the run summary `entrypoint.sh` prints. Today it is printed only when `dbt build` succeeds, so a failing build is not a heartbeat: the failure alert pages, and if builds keep failing for `MISSING_RUN_DURATION` the missing-run alert opens too. #77 makes `entrypoint.sh` print the summary on failure as well; this alert is meant to land with or after it.
+* The heartbeat is the run summary `entrypoint.sh` prints. It is printed for a failed `dbt build` too (#77), so a failing build still counts as a run: the failure alert pages and the missing-run alert stays closed. A run that dies before dbt writes results logs no heartbeat.
 * Channels: optional but recommended via `infra/85-ensure-notification-channels.sh` (sets `NOTIFICATION_CHANNELS`).
 
 Usage
@@ -905,8 +983,15 @@ Usage
   * The script updates `infra/.env` and can export a helper file `.notification_channels.env`.
 * Create metrics + policies:
   * `(cd infra && ./90-monitoring.sh)`
-* Override names/regions (optional):
-  * `JOB_NAME=dbt-prod-run SCHED_JOB_NAME=dbt-prod-nightly REGION=us-central1 SCHED_REGION=us-central1 (cd infra && ./90-monitoring.sh)`
+* Override names/regions or cost threshold (optional):
+  * `JOB_NAME=dbt-prod-run SCHED_JOB_NAME=dbt-prod-nightly BQ_BYTES_SCANNED_ALERT_GB=25 (cd infra && ./90-monitoring.sh)`
+
+Cost guardrails (recommended per project)
+
+* **Per-query cap**: set `DBT_MAX_BYTES_BILLED` (in `infra/.env` / Cloud Run Job env vars) to a ceiling appropriate for your warehouse size.
+* **Per-query cap in CI**: 1 TB by default. To change it, set `CI_MAX_BYTES_BILLED` in `infra/.env` and rerun `infra/25-set-github-secrets.sh`, or set the GitHub secret directly. It covers PR `dbt build` queries and data diffs, which read every column of the dev and prod tables. A build query over the cap fails the PR check; a diff over it shows as "Over byte cap" in the PR summary. The prod cap does not apply to CI, and an empty value means the 1 TB default.
+* **Daily circuit breaker**: set custom BigQuery daily query quotas (`QueryUsagePerDay` and `QueryUsagePerUserPerDay` under **IAM & Admin → Quotas**) so a runaway loop cannot consume the default 200 TiB/day limit.
+* **Project-wide budget**: configure a GCP **Billing Budget** in Cloud Console (**Billing → Budgets & alerts**) to cover non-BigQuery spend (Cloud Run, GCS, Artifact Registry) as well; billing accounts live outside project IAM and are not scripted by `infra/`.
 
 Notes
 
@@ -945,6 +1030,10 @@ Notes
 
 [1]: https://www.datafold.com/blog/how-to-setup-dbt-development-environments "Optimizing dbt development environments | Datafold"
 [2]: https://melbdataguy.medium.com/implementing-ci-cd-for-dbt-core-with-bigquery-and-github-actions-f930d48a674b "Implementing CI/CD for dbt-core with BigQuery and Github Actions | by melbdataguy | Medium"
+[run-cross-project]: https://docs.cloud.google.com/run/docs/configuring/jobs/service-identity#use-service-accounts-in-other-projects
+[scheduler-http-auth]: https://docs.cloud.google.com/scheduler/docs/http-target-auth
+[run-iam-permissions]: https://docs.cloud.google.com/run/docs/reference/iam/permissions
+[iam-role-grants]: https://docs.cloud.google.com/iam/docs/setting-limits-on-granting-roles
 [3]: https://klaviyo.tech/continuous-integration-with-dbt-part-2-47c093a0548e "Continuous Integration with dbt (Part 2) | by Corey Angers | Klaviyo Engineering"
 [4]: https://hiflylabs.com/blog/2023/3/16/dbt-docs-as-a-static-website?utm_source=chatgpt.com "dbt Docs as a Static Website"
 [5]: https://www.metaplane.dev/blog/host-and-share-dbt-docs?utm_source=chatgpt.com "3 ways to host and share dbt docs"

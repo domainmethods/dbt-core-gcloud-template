@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for infra/90-monitoring.sh: policy create / update / skip-if-unchanged,
-# preserving console-set policy fields, notification channel handling, and the
-# log-metric filters / policy JSON it generates.
+# preserving console-set policy fields, notification channel handling, the
+# log-metric filters / policy JSON it generates, and the optional BigQuery
+# bytes-billed alert.
 # Dependency-free: bash 3.2+, coreutils, jq. Stubs gcloud on PATH. No `set -e`.
 #
 # Usage: bash scripts/tests/test_monitoring.sh
@@ -314,6 +315,55 @@ assert_not_contains "$CALLS" "policies delete" "does not delete it"
 make_sandbox
 run_case 'MISSING_RUN_ALERT=no'
 assert_eq "$RUN_RC" "2" "a value other than true/false exits 2"
+
+echo "scenario 16: BigQuery bytes-billed alert is skipped when unset or 0"
+make_sandbox
+run_case ''
+assert_contains "$RUN_OUT" "Skipping BigQuery bytes-billed alert" "unset: says it is skipped"
+assert_eq "$(grep -c 'policies create' <<<"$CALLS")" "5" "unset: creates only the 5 standard policies"
+make_sandbox
+run_case 'BQ_BYTES_SCANNED_ALERT_GB=0'
+assert_eq "$RUN_RC" "0" "0: script exits 0"
+assert_contains "$RUN_OUT" "Skipping BigQuery bytes-billed alert" "0: says it is skipped"
+assert_eq "$(grep -c 'policies create' <<<"$CALLS")" "5" "0: creates only the 5 standard policies"
+
+echo "scenario 17: a positive BQ_BYTES_SCANNED_ALERT_GB creates the bytes-billed policy"
+make_sandbox
+run_case 'BQ_BYTES_SCANNED_ALERT_GB=25'
+assert_eq "$RUN_RC" "0" "script exits 0"
+assert_eq "$(grep -c 'policies create' <<<"$CALLS")" "6" "creates 6 policies"
+pf=$(policy_file "BigQuery Bytes Billed (>25 GB/hr)")
+ct=$(jq -c '.conditions[0].conditionThreshold' "$pf")
+assert_eq "$(jq -r '.filter' <<<"$ct")" \
+  'metric.type="bigquery.googleapis.com/query/scanned_bytes_billed" resource.type="global"' "reads the built-in bytes-billed metric"
+assert_eq "$(jq -r '.aggregations[0] | [.alignmentPeriod, .perSeriesAligner, .crossSeriesReducer] | join(" ")' <<<"$ct")" \
+  "3600s ALIGN_SUM REDUCE_SUM" "1h ALIGN_SUM, summed across series"
+assert_eq "$(jq -r '[.comparison, .thresholdValue, .duration] | join(" ")' <<<"$ct")" \
+  "COMPARISON_GT 25000000000 0s" "fires above 25 GB billed in the hour"
+assert_contains "$(jq -r '.documentation.content' "$pf")" "INFORMATION_SCHEMA.JOBS_BY_PROJECT" "runbook says where to find the query"
+
+echo "scenario 18: bytes-billed policy follows the update rules (#54)"
+run_case 'BQ_BYTES_SCANNED_ALERT_GB=25'
+assert_eq "$(grep -c 'policies create' <<<"$CALLS")" "0" "re-run creates none"
+assert_eq "$(grep -c 'policies update' <<<"$CALLS")" "0" "re-run with nothing changed sends no update"
+assert_contains "$RUN_OUT" "Policy unchanged: BigQuery Bytes Billed (>25 GB/hr)" "re-run reports it unchanged"
+lf=$(live_file "BigQuery Bytes Billed (>25 GB/hr)")
+jq '.enabled = false | .conditions[0].conditionThreshold.duration = "600s"' "$lf" > "$lf.tmp" && mv "$lf.tmp" "$lf"
+run_case 'BQ_BYTES_SCANNED_ALERT_GB=25'
+assert_eq "$(grep -c 'policies update' <<<"$CALLS")" "1" "a drifted condition is updated"
+assert_eq "$(jq -r '.conditions[0].conditionThreshold.duration' "$lf")" "0s" "drift is reverted"
+assert_eq "$(jq -c '.enabled' "$lf")" "false" "a bytes-billed policy disabled in the console stays disabled"
+run_case ''
+assert_not_contains "$CALLS" "policies delete" "unsetting it later does not delete the policy"
+
+echo "scenario 19: an invalid BQ_BYTES_SCANNED_ALERT_GB fails"
+for v in 25gb -5 1.5 007; do
+  make_sandbox
+  run_case "BQ_BYTES_SCANNED_ALERT_GB=$v"
+  assert_eq "$RUN_RC" "1" "BQ_BYTES_SCANNED_ALERT_GB=$v exits 1"
+  assert_contains "$RUN_OUT" "must be a positive integer" "BQ_BYTES_SCANNED_ALERT_GB=$v names the rule"
+  assert_eq "$(policy_file "BigQuery Bytes Billed (>$v GB/hr)")" "" "BQ_BYTES_SCANNED_ALERT_GB=$v sends no bytes-billed policy"
+done
 
 echo "results: passed: $PASS_COUNT, failed: $FAIL_COUNT"
 [[ $FAIL_COUNT -eq 0 ]]
