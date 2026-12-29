@@ -19,6 +19,15 @@ info(){ echo "[info] $*"; }
 
 require_env PROJECT_ID REGION AR_REPO IMAGE_NAME IMAGE_TAG PROD_SA_ID PROD_DATASET BQ_LOCATION
 
+# Secret Manager secrets as env vars (#32); infra/12-secret-manager.sh sets them up.
+# Parsed first, so a bad entry stops the script before it creates or builds anything.
+SECRET_ARGS=()
+if [[ -n "${PROD_SECRETS:-}" ]]; then
+  source ../scripts/prod_secrets.sh
+  SECRET_MAP=$(prod_secrets_flag "$PROD_SECRETS")
+  [[ -z "$SECRET_MAP" ]] || SECRET_ARGS=(--set-secrets="$SECRET_MAP")
+fi
+
 PROD_PROJECT_ID="${PROD_PROJECT_ID:-$PROJECT_ID}"
 PROD_SA_EMAIL="${PROD_SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
 IMAGE_PATH="${REGION}-docker.pkg.dev/${PROD_PROJECT_ID}/${AR_REPO}/${IMAGE_NAME}"
@@ -143,6 +152,7 @@ gcloud run jobs deploy dbt-prod-run \
   --memory=2Gi \
   --cpu=1 \
   --set-env-vars="${ENV_VARS}" \
+  ${SECRET_ARGS[@]+"${SECRET_ARGS[@]}"} \
   --project "${PROD_PROJECT_ID}"
 
 info "Cloud Run Job deployed."

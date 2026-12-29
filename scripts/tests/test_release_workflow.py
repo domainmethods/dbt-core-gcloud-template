@@ -218,6 +218,30 @@ jq -r "$4" <<<"$MAIN_BRANCH"
         for flag in ("--service-account", "--task-timeout", "--set-secrets", "--clear-secrets"):
             self.assertNotIn(flag, update)
 
+    def test_update_adds_listed_secrets_without_replacing_the_rest(self):
+        self.secrets["PROD_SECRETS"] = "API_KEY=api-key,DB_PASS=db-pass:3"
+        result = self.step(APPLY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        update = self.calls.read_text().splitlines()[-1]
+        self.assertIn("--update-secrets API_KEY=api-key:latest,DB_PASS=db-pass:3", update)
+        self.assertNotIn("--set-secrets", update)
+
+    def test_create_mounts_listed_secrets(self):
+        self.secrets["PROD_SECRETS"] = "API_KEY=api-key"
+        result = self.step(APPLY, DESCRIBE_STATUS="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        create = self.calls.read_text().splitlines()[-1]
+        self.assertIn("gcloud run jobs create", create)
+        self.assertIn("--set-secrets API_KEY=api-key:latest", create)
+
+    def test_bad_secret_list_stops_before_changing_the_job(self):
+        self.secrets["PROD_SECRETS"] = "API_KEY"
+        for status in ("0", "1"):
+            with self.subTest(describe_status=status):
+                self.calls.write_text("")
+                self.assertNotEqual(self.step(APPLY, DESCRIBE_STATUS=status).returncode, 0)
+                self.assertNotRegex(self.calls.read_text(), "run jobs (create|update)")
+
     def test_create_uses_first_release_configuration_and_defaults(self):
         state = self.root / "created.yaml"
         for config in (

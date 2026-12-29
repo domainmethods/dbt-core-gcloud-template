@@ -81,6 +81,7 @@ jobs:
           DBT_MAX_BYTES_BILLED: ${{ secrets.DBT_MAX_BYTES_BILLED }}
           DBT_BQ_PRIORITY: ${{ secrets.DBT_BQ_PRIORITY }}
           DBT_JOB_EXECUTION_TIMEOUT_SEC: ${{ secrets.DBT_JOB_EXECUTION_TIMEOUT_SEC }}
+          PROD_SECRETS: ${{ secrets.PROD_SECRETS }}
         run: |
           JOB=dbt-prod-run
           set -e
@@ -95,8 +96,17 @@ jobs:
             "DBT_DOCS_BUCKET=$DBT_DOCS_BUCKET"
             "DBT_PROFILES_DIR=$DBT_PROFILES_DIR"
           )
+          # Secret Manager secrets as env vars (#32): ENV_VAR=secret-name pairs, set up by
+          # infra/12-secret-manager.sh. An update adds or changes the listed ones and keeps
+          # any others on the job, like the other operator-owned settings (#160).
+          secret_map=""
+          if [[ -n "$PROD_SECRETS" ]]; then
+            source scripts/prod_secrets.sh
+            secret_map=$(prod_secrets_flag "$PROD_SECRETS")
+          fi
           if gcloud run jobs describe "$JOB" "${job_location[@]}" >/dev/null 2>&1; then
             action=update
+            [[ -z "$secret_map" ]] || args+=(--update-secrets "$secret_map")
             args+=(--update-env-vars "$(IFS=,; printf '%s' "${job_env[*]}")")
           else
             action=create
@@ -116,6 +126,7 @@ jobs:
             ' "${job_env[@]}" > "$env_file"
             args+=(--env-vars-file "$env_file" --service-account "$PROD_SA_EMAIL"
               --task-timeout=3600s --memory=2Gi --cpu=1 --max-retries=0)
+            [[ -z "$secret_map" ]] || args+=(--set-secrets "$secret_map")
           fi
 
           # Read the live ref after selecting the action and before changing the job.

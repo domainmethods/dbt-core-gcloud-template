@@ -44,7 +44,7 @@ ARTIFACTS_BUCKET="${DBT_ARTIFACTS_BUCKET:-${DBT_DOCS_BUCKET}}"
 
 # Optional values: empty in .env means "use the workflow's default", so a secret
 # left over from an earlier run would override it. Delete those instead of skipping.
-OPTIONAL_SECRETS=" SCHED_CRON GENERATE_DOCS RUN_FRESHNESS FRESHNESS_SELECT DBT_MAX_BYTES_BILLED CI_MAX_BYTES_BILLED DBT_BQ_PRIORITY DBT_JOB_EXECUTION_TIMEOUT_SEC "
+OPTIONAL_SECRETS=" SCHED_CRON GENERATE_DOCS RUN_FRESHNESS FRESHNESS_SELECT DBT_MAX_BYTES_BILLED CI_MAX_BYTES_BILLED DBT_BQ_PRIORITY DBT_JOB_EXECUTION_TIMEOUT_SEC PROD_SECRETS "
 
 # One call per secret instead of an associative array: `declare -A` needs bash 4,
 # and macOS ships /bin/bash 3.2, which `#!/usr/bin/env bash` picks up by default.
@@ -96,5 +96,7 @@ set_secret DBT_MAX_BYTES_BILLED "${DBT_MAX_BYTES_BILLED:-}"
 set_secret CI_MAX_BYTES_BILLED "${CI_MAX_BYTES_BILLED:-}"
 set_secret DBT_BQ_PRIORITY "${DBT_BQ_PRIORITY:-}"
 set_secret DBT_JOB_EXECUTION_TIMEOUT_SEC "${DBT_JOB_EXECUTION_TIMEOUT_SEC:-}"
+# Secret Manager mappings for release.yml (#32); names only, no values
+set_secret PROD_SECRETS "${PROD_SECRETS:-}"
 
 echo "Done. Verify with: gh secret list -R $GITHUB_REPO"

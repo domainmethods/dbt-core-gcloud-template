@@ -114,6 +114,24 @@ fi
     "roles/cloudscheduler.admin|cloudscheduler.jobs.create|Create Cloud Scheduler jobs|${SCHED_LOC_REF_ID}"
   )
 
+  # Only needed with PROD_SECRETS, and in PROD_PROJECT_ID, where 12-secret-manager.sh
+  # creates the secrets. That project's own policy decides, not PROJECT_ID's.
+  SECRETS_PROJECT_ID="${PROD_PROJECT_ID:-$PROJECT_ID}"
+  SECRETS_POLICY_TMP="$PROJ_POLICY_TMP"
+  SECRETS_OWNER=$OWNER_DIRECT
+  if [[ -n "${PROD_SECRETS:-}" ]]; then
+    checks+=("roles/secretmanager.admin|secretmanager.secrets.create|Create Secret Manager secrets in ${SECRETS_PROJECT_ID} (12-secret-manager.sh)|//cloudresourcemanager.googleapis.com/projects/${SECRETS_PROJECT_ID}")
+    if [[ "$SECRETS_PROJECT_ID" != "$PROJECT_ID" ]]; then
+      SECRETS_POLICY_TMP="$(mktemp)"
+      SECRETS_OWNER=0
+      gcloud projects get-iam-policy "$SECRETS_PROJECT_ID" --format=json >"$SECRETS_POLICY_TMP" 2>/dev/null \
+        || echo '{}' >"$SECRETS_POLICY_TMP"
+      if jq -e --arg m "$MEMBER" '.bindings[]? | select(.role=="roles/owner") | .members[]? | select(.==$m)' "$SECRETS_POLICY_TMP" >/dev/null; then
+        SECRETS_OWNER=1
+      fi
+    fi
+  fi
+
   LAST_TROUBLESHOOT_JSON=""
   LAST_TROUBLESHOOT_PRINCIPAL=""
   # (resource_type_for/resource_service_for not needed in simplified probe)
@@ -172,15 +190,19 @@ fi
     dbg "(${idx}/${total_checks}) ${label} [${need_role}]"
     IFS=',' read -r -a resources <<<"$variants"
     access="UNKNOWN"
+    policy="$PROJ_POLICY_TMP"; owner=$OWNER_DIRECT
+    if [[ "$need_role" == roles/secretmanager.admin ]]; then
+      policy="$SECRETS_POLICY_TMP"; owner=$SECRETS_OWNER
+    fi
     # Owner fast-path per check
-    if (( OWNER_DIRECT == 1 )); then
+    if (( owner == 1 )); then
       printf "[OK] %s (%s) [owner]\n" "$perm" "$label"
       ((ok_count++))
       dbg "Pausing briefly to respect API quota..."; sleep 1
       continue
     fi
     # Direct role binding check
-    if jq -e --arg r "$need_role" --arg m "$MEMBER" '.bindings[]? | select(.role==$r) | .members[]? | select(.==$m)' "$PROJ_POLICY_TMP" >/dev/null; then
+    if jq -e --arg r "$need_role" --arg m "$MEMBER" '.bindings[]? | select(.role==$r) | .members[]? | select(.==$m)' "$policy" >/dev/null; then
       printf "[OK] %s (%s) [role]\n" "$perm" "$label"
       ((ok_count++))
       dbg "Pausing briefly to respect API quota..."; sleep 1
@@ -214,7 +236,7 @@ fi
       printf "[OK] %s (%s)\n" "$perm" "$label"
       ((ok_count++))
     elif [[ "$access" == "UNKNOWN" ]]; then
-      if (( OWNER_DIRECT == 1 )); then
+      if (( owner == 1 )); then
         dbg "Resolving UNKNOWN via Owner for ${perm}"
         printf "[OK] %s (%s) [owner]\n" "$perm" "$label"
         ((ok_count++))
